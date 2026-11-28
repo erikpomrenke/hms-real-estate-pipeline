@@ -18,6 +18,7 @@ import io
 import json
 import os
 import sys
+import time
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -68,10 +69,46 @@ def log(msg: str) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
+def _is_transient(exc: Exception) -> bool:
+    """True for errors worth retrying: network blips, 429 rate limits, 5xx."""
+    if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        return True
+    status = None
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        status = exc.response.status_code
+    else:
+        # gspread.exceptions.APIError carries the underlying requests response
+        resp = getattr(exc, "response", None)
+        status = getattr(resp, "status_code", None)
+    if status is not None:
+        return status == 429 or status >= 500
+    # google-auth token refresh failures surface as TransportError
+    return type(exc).__name__ in ("TransportError", "RefreshError") and "invalid_grant" not in str(exc)
+
+
+def with_retry(fn, what: str, attempts: int = 5, base_wait: float = 5.0):
+    """Call fn(), retrying transient failures with linear backoff."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            if attempt >= attempts or not _is_transient(exc):
+                raise
+            wait = base_wait * attempt
+            log(f"  {what} failed ({type(exc).__name__}: {exc}); retrying in {wait:.0f}s "
+                f"(attempt {attempt}/{attempts})")
+            time.sleep(wait)
+
+
 def download_source_csv() -> pd.DataFrame:
     log(f"Downloading source CSV from {SOURCE_URL}")
-    resp = requests.get(SOURCE_URL, timeout=180)
-    resp.raise_for_status()
+
+    def _get():
+        r = requests.get(SOURCE_URL, timeout=180)
+        r.raise_for_status()
+        return r
+
+    resp = with_retry(_get, "Download of source CSV")
     size_mb = len(resp.content) / (1024 * 1024)
     log(f"Downloaded {size_mb:.1f} MB")
 
@@ -162,15 +199,11 @@ def write_dataframe_in_chunks(ws, df: pd.DataFrame, max_cells_per_request: int =
     keeps each request small enough to succeed, and retries transient
     failures with backoff.
     """
-    import time
-
-    import gspread
-
     n_cols = max(len(df.columns), 1)
     rows_per_chunk = max(1, max_cells_per_request // n_cols)
 
     # header row first
-    ws.update(range_name="A1", values=[df.columns.tolist()])
+    with_retry(lambda: ws.update(range_name="A1", values=[df.columns.tolist()]), "Header write")
 
     values = df.values.tolist()
     total_rows = len(values)
@@ -179,19 +212,10 @@ def write_dataframe_in_chunks(ws, df: pd.DataFrame, max_cells_per_request: int =
         start_row = start + 2  # +1 for header, +1 because sheets are 1-indexed
         range_name = f"A{start_row}"
 
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                ws.update(range_name=range_name, values=chunk)
-                break
-            except gspread.exceptions.APIError as exc:
-                if attempt >= 4:
-                    raise
-                wait = 5 * attempt
-                log(f"  Sheets API error on rows {start_row}-{start_row + len(chunk) - 1}, "
-                    f"retrying in {wait}s (attempt {attempt}/4): {exc}")
-                time.sleep(wait)
+        with_retry(
+            lambda: ws.update(range_name=range_name, values=chunk),
+            f"Write of rows {start_row}-{start_row + len(chunk) - 1}",
+        )
 
         log(f"  Wrote rows {start_row}-{start_row + len(chunk) - 1} of {total_rows + 1}")
         time.sleep(1.1)  # stay comfortably under Sheets API per-minute write quota
@@ -216,15 +240,23 @@ def push_to_google_sheets(tables: dict) -> None:
     info = json.loads(creds_json)
     creds = Credentials.from_service_account_info(info, scopes=SCOPES)
     gc = gspread.authorize(creds)
-    sh = gc.open_by_key(spreadsheet_id)
+    sh = with_retry(lambda: gc.open_by_key(spreadsheet_id), "Opening spreadsheet")
 
     for sheet_name, df in tables.items():
         log(f"Pushing tab '{sheet_name}' ({len(df)} rows x {len(df.columns)} cols)")
+        n_rows, n_cols = len(df) + 1, len(df.columns)  # +1 for header
         try:
-            ws = sh.worksheet(sheet_name)
-            ws.clear()
+            ws = with_retry(lambda: sh.worksheet(sheet_name), f"Opening tab '{sheet_name}'")
+            with_retry(ws.clear, f"Clearing tab '{sheet_name}'")
+            # Size the grid to exactly fit the data: grows it as HMS adds rows
+            # (writes past the grid edge fail), and shrinks leftover empty cells,
+            # which also count toward Sheets' 10M-cell limit.
+            with_retry(lambda: ws.resize(rows=n_rows, cols=n_cols), f"Resizing tab '{sheet_name}'")
         except gspread.exceptions.WorksheetNotFound:
-            ws = sh.add_worksheet(title=sheet_name, rows=str(len(df) + 10), cols=str(len(df.columns) + 5))
+            ws = with_retry(
+                lambda: sh.add_worksheet(title=sheet_name, rows=n_rows, cols=n_cols),
+                f"Creating tab '{sheet_name}'",
+            )
 
         # gspread needs everything as strings/numbers, not NaT/NaN
         clean_df = df.copy()
@@ -237,11 +269,12 @@ def push_to_google_sheets(tables: dict) -> None:
 
     # stamp a "last updated" marker so the Tableau dashboard can show data freshness
     try:
-        meta_ws = sh.worksheet("_metadata")
-        meta_ws.clear()
+        meta_ws = with_retry(lambda: sh.worksheet("_metadata"), "Opening tab '_metadata'")
+        with_retry(meta_ws.clear, "Clearing tab '_metadata'")
     except gspread.exceptions.WorksheetNotFound:
-        meta_ws = sh.add_worksheet(title="_metadata", rows="5", cols="2")
-    meta_ws.update([["last_updated_utc", datetime.now(timezone.utc).isoformat()]])
+        meta_ws = with_retry(lambda: sh.add_worksheet(title="_metadata", rows=5, cols=2), "Creating tab '_metadata'")
+    stamp = [["last_updated_utc", datetime.now(timezone.utc).isoformat()]]
+    with_retry(lambda: meta_ws.update(range_name="A1", values=stamp), "Writing '_metadata'")
 
     log("Push to Google Sheets complete")
 
